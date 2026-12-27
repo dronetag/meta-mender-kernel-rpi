@@ -1,39 +1,21 @@
 # Dronetag boot-pin convention. The application's device tree fills
-# these aliases, each pointing at a node whose gpios cell 1 is the pin:
-#   dt-status-led-red/-green/-blue   status LED
-#   dt-factory-reset                 factory-reset input
-# (Scout fills them from its overlays; the pins are defined once there.)
-# An unfilled alias leaves its dt_pin_* variable unset and the guarded
-# actions below skip that feature. fdt get value renders cells as
-# 0x-hex; the gpio command wants decimal, hence setexpr fmt.
+# these aliases:
+#   dt-status-led-red/-green/-blue   GPIO RGB status LED (gpios cell 1 = pin)
+#   dt-status-led-lp5815             TI LP5815 RGB status LED on an I2C bus
+#   dt-factory-reset                 factory-reset input (gpios cell 1 = pin)
+# The dtled command reads the LED aliases itself and drives every LED that
+# is there. An unfilled factory-reset alias leaves dt_pin_factory unset and
+# the guarded block below skips it. fdt get value renders cells as 0x-hex;
+# the gpio command wants decimal, hence setexpr fmt.
 fdt addr ${fdt_addr}
-if fdt get value dt_path /aliases dt-status-led-red; then
-    if fdt get value dt_hex ${dt_path} gpios 1; then
-        setexpr dt_pin_led_r fmt %d ${dt_hex}
-    fi
-fi
-if fdt get value dt_path /aliases dt-status-led-green; then
-    if fdt get value dt_hex ${dt_path} gpios 1; then
-        setexpr dt_pin_led_g fmt %d ${dt_hex}
-    fi
-fi
-if fdt get value dt_path /aliases dt-status-led-blue; then
-    if fdt get value dt_hex ${dt_path} gpios 1; then
-        setexpr dt_pin_led_b fmt %d ${dt_hex}
-    fi
-fi
 if fdt get value dt_path /aliases dt-factory-reset; then
     if fdt get value dt_hex ${dt_path} gpios 1; then
         setexpr dt_pin_factory fmt %d ${dt_hex}
     fi
 fi
 
-# Turn on status LED (R+G) yellow to signal power on
-if test -n "${dt_pin_led_r}"; then
-    gpio set ${dt_pin_led_r}
-    gpio set ${dt_pin_led_g}
-    gpio clear ${dt_pin_led_b}
-fi
+# Status LED yellow to signal power on
+dtled yellow
 
 run mender_setup
 mmc dev ${mender_uboot_dev}
@@ -83,11 +65,7 @@ imxtract ${kernel_addr_r} bootscr-boot.scr ${boot_script_addr}
 source ${boot_script_addr}
 
 # Kernel load failed: status LED to solid red
-if test -n "${dt_pin_led_r}"; then
-    gpio set ${dt_pin_led_r}
-    gpio clear ${dt_pin_led_g}
-    gpio clear ${dt_pin_led_b}
-fi
+dtled red
 
 # You can get to console by sending password (configured in CONFIG_AUTOBOOT_STOP_STR_CRYPT)
 # and saved in shared Hardware keypass.

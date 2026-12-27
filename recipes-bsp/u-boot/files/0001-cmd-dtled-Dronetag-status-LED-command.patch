@@ -1,0 +1,254 @@
+From 312e051f4fc8b30ff50672cff89d8b67473e1cc7 Mon Sep 17 00:00:00 2001
+From: optical-o <tomas@dronetag.com>
+Date: Sun, 27 Dec 2026 22:46:26 +0100
+Subject: [PATCH] cmd: dtled: Dronetag status LED command
+
+dtled <colour> sets one colour on every status LED that the control
+device tree names through the Dronetag boot-pin aliases: the GPIO RGB
+LED (dt-status-led-red/-green/-blue) and a TI LP5815 RGB LED driver on
+a DM I2C bus (dt-status-led-lp5815). A missing alias skips that LED.
+A failure prints a warning and the command still returns success.
+
+Upstream-Status: Inappropriate [Dronetag-specific boot-pin convention]
+Signed-off-by: optical-o <tomas@dronetag.com>
+---
+ cmd/Kconfig  |   9 +++
+ cmd/Makefile |   1 +
+ cmd/dtled.c  | 196 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 206 insertions(+)
+ create mode 100644 cmd/dtled.c
+
+diff --git a/cmd/Kconfig b/cmd/Kconfig
+index df6d71c1..efd532ad 100644
+--- a/cmd/Kconfig
++++ b/cmd/Kconfig
+@@ -1130,6 +1130,15 @@ config CMD_GPIO
+ 	help
+ 	  GPIO support.
+ 
++config CMD_DTLED
++	bool "dtled - Dronetag status LED"
++	depends on DM_GPIO
++	help
++	  Sets one colour on the Dronetag status LEDs that the control
++	  device tree names through the boot-pin aliases: the GPIO RGB LED
++	  (dt-status-led-red/-green/-blue) and, with DM_I2C, a TI LP5815
++	  RGB LED driver (dt-status-led-lp5815).
++
+ config CMD_GPIO_READ
+ 	bool "gpio read - save GPIO value to variable"
+ 	depends on CMD_GPIO
+diff --git a/cmd/Makefile b/cmd/Makefile
+index 9a6790cc..4f129d7b 100644
+--- a/cmd/Makefile
++++ b/cmd/Makefile
+@@ -91,6 +91,7 @@ obj-$(CONFIG_CMD_FUSE) += fuse.o
+ obj-$(CONFIG_CMD_FWU_METADATA) += fwu_mdata.o
+ obj-$(CONFIG_CMD_GETTIME) += gettime.o
+ obj-$(CONFIG_CMD_GPIO) += gpio.o
++obj-$(CONFIG_CMD_DTLED) += dtled.o
+ obj-$(CONFIG_CMD_HISTORY) += history.o
+ obj-$(CONFIG_CMD_HVC) += smccc.o
+ obj-$(CONFIG_CMD_I2C) += i2c.o
+diff --git a/cmd/dtled.c b/cmd/dtled.c
+new file mode 100644
+index 00000000..b94fef95
+--- /dev/null
++++ b/cmd/dtled.c
+@@ -0,0 +1,196 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * dtled - Dronetag status LED
++ *
++ * Sets one colour on every status LED that the control device tree
++ * describes, through the Dronetag boot-pin aliases:
++ *
++ *   dt-status-led-red/-green/-blue  nodes with a "gpios" property: the
++ *                                   GPIO RGB LED (Scout Gen1), one pin per
++ *                                   colour, on = active level of the pin
++ *   dt-status-led-lp5815            I2C child node of a DM I2C bus, "reg"
++ *                                   is the chip address: TI LP5815 RGB LED
++ *                                   driver (Scout Gen2). Optional:
++ *                                   dronetag,channels = <r g b> (OUTx index
++ *                                   of each colour, default <0 1 2>) and
++ *                                   dronetag,dot-current = <r g b>
++ *                                   (0..255, default <128 128 128>)
++ *
++ * A missing alias skips that LED. A failure only prints a warning and the
++ * command still returns success, so a boot script never stops on the LED.
++ */
++
++#include <command.h>
++#include <dm.h>
++#include <i2c.h>
++#include <log.h>
++#include <asm/gpio.h>
++#include <dm/ofnode.h>
++#include <linux/string.h>
++
++struct dtled_color {
++	const char *name;
++	u8 rgb[3];
++};
++
++static const struct dtled_color dtled_colors[] = {
++	{ "off",     { 0x00, 0x00, 0x00 } },
++	{ "red",     { 0xff, 0x00, 0x00 } },
++	{ "green",   { 0x00, 0xff, 0x00 } },
++	{ "blue",    { 0x00, 0x00, 0xff } },
++	{ "yellow",  { 0xff, 0xff, 0x00 } },
++	{ "magenta", { 0xff, 0x00, 0xff } },
++	{ "white",   { 0xff, 0xff, 0xff } },
++};
++
++static const char *const dtled_gpio_aliases[3] = {
++	"dt-status-led-red", "dt-status-led-green", "dt-status-led-blue",
++};
++
++/* Returns the number of GPIO colour pins that were set. */
++static int dtled_gpio(const u8 rgb[3])
++{
++	int i, done = 0;
++
++	for (i = 0; i < 3; i++) {
++		struct gpio_desc desc;
++		ofnode node = ofnode_get_aliases_node(dtled_gpio_aliases[i]);
++		int ret;
++
++		if (!ofnode_valid(node))
++			continue;
++		ret = gpio_request_by_name_nodev(node, "gpios", 0, &desc,
++						 GPIOD_IS_OUT);
++		if (ret) {
++			printf("dtled: %s: no GPIO (%d)\n",
++			       dtled_gpio_aliases[i], ret);
++			continue;
++		}
++		ret = dm_gpio_set_value(&desc, rgb[i] ? 1 : 0);
++		if (ret)
++			printf("dtled: %s: set failed (%d)\n",
++			       dtled_gpio_aliases[i], ret);
++		else
++			done++;
++		/* The pin keeps its level after free. */
++		dm_gpio_free(desc.dev, &desc);
++	}
++	return done;
++}
++
++#if CONFIG_IS_ENABLED(DM_I2C)
++/* LP5815 registers (TI SNVSCP2B, section 7.6) */
++#define LP5815_CHIP_EN		0x00
++#define LP5815_DEV_CONFIG0	0x01
++#define LP5815_DEV_CONFIG1	0x02
++#define LP5815_DEV_CONFIG2	0x03
++#define LP5815_DEV_CONFIG3	0x04
++#define LP5815_DEV_CONFIG4	0x05
++#define LP5815_UPDATE_CMD	0x0f
++#define LP5815_FLAG_CLR		0x13
++#define LP5815_OUT0_DC		0x14
++#define LP5815_OUT0_PWM		0x18
++
++#define LP5815_CHIP_EN_ON	0x03	/* CHIP_EN=1, INSTABLINK_DIS=1 */
++#define LP5815_OUT_ALL_EN	0x07
++#define LP5815_UPDATE		0x55
++#define LP5815_FLAG_CLR_POR	0x01
++
++static int dtled_lp5815(const u8 rgb[3])
++{
++	ofnode node = ofnode_get_aliases_node("dt-status-led-lp5815");
++	u32 channels[3] = { 0, 1, 2 };
++	u32 dc[3] = { 0x80, 0x80, 0x80 };
++	struct udevice *bus, *chip;
++	u8 pwm[3] = { 0, 0, 0 };
++	u32 addr;
++	int i, ret;
++
++	if (!ofnode_valid(node))
++		return 0;
++	if (ofnode_read_u32(node, "reg", &addr)) {
++		printf("dtled: dt-status-led-lp5815: no reg\n");
++		return 0;
++	}
++	ofnode_read_u32_array(node, "dronetag,channels", channels, 3);
++	ofnode_read_u32_array(node, "dronetag,dot-current", dc, 3);
++	for (i = 0; i < 3; i++) {
++		if (channels[i] > 2) {
++			printf("dtled: dt-status-led-lp5815: bad channel %u\n",
++			       channels[i]);
++			return 0;
++		}
++		pwm[channels[i]] = rgb[i];
++	}
++
++	ret = uclass_get_device_by_ofnode(UCLASS_I2C, ofnode_get_parent(node),
++					  &bus);
++	if (ret) {
++		printf("dtled: LP5815: no I2C bus (%d)\n", ret);
++		return 0;
++	}
++	ret = dm_i2c_probe(bus, addr, 0, &chip);
++	if (ret) {
++		printf("dtled: LP5815: no answer at 0x%02x (%d)\n", addr, ret);
++		return 0;
++	}
++
++	/*
++	 * Program procedure of TI SNVSCP2B section 8.2.3.1, the same as the
++	 * Linux scout-led-status-controller: chip on and instant blinking
++	 * off, clear POR, 25.5 mA range, dot current, OUT0-2 on, no fade,
++	 * manual PWM mode, update, then the PWM values.
++	 */
++	ret = dm_i2c_reg_write(chip, LP5815_CHIP_EN, LP5815_CHIP_EN_ON);
++	ret |= dm_i2c_reg_write(chip, LP5815_FLAG_CLR, LP5815_FLAG_CLR_POR);
++	ret |= dm_i2c_reg_write(chip, LP5815_DEV_CONFIG0, 0x00);
++	for (i = 0; i < 3; i++)
++		ret |= dm_i2c_reg_write(chip, LP5815_OUT0_DC + i, dc[i] & 0xff);
++	ret |= dm_i2c_reg_write(chip, LP5815_DEV_CONFIG1, LP5815_OUT_ALL_EN);
++	ret |= dm_i2c_reg_write(chip, LP5815_DEV_CONFIG2, 0x00);
++	ret |= dm_i2c_reg_write(chip, LP5815_DEV_CONFIG3, 0x00);
++	ret |= dm_i2c_reg_write(chip, LP5815_DEV_CONFIG4, 0x00);
++	ret |= dm_i2c_reg_write(chip, LP5815_UPDATE_CMD, LP5815_UPDATE);
++	for (i = 0; i < 3; i++)
++		ret |= dm_i2c_reg_write(chip, LP5815_OUT0_PWM + i, pwm[i]);
++	if (ret) {
++		printf("dtled: LP5815: write failed\n");
++		return 0;
++	}
++	return 1;
++}
++#else
++static int dtled_lp5815(const u8 rgb[3])
++{
++	return 0;
++}
++#endif
++
++static int do_dtled(struct cmd_tbl *cmdtp, int flag, int argc,
++		    char *const argv[])
++{
++	const struct dtled_color *color = NULL;
++	int i, gpio, lp;
++
++	if (argc != 2)
++		return CMD_RET_USAGE;
++	for (i = 0; i < ARRAY_SIZE(dtled_colors); i++)
++		if (!strcmp(argv[1], dtled_colors[i].name))
++			color = &dtled_colors[i];
++	if (!color)
++		return CMD_RET_USAGE;
++
++	gpio = dtled_gpio(color->rgb);
++	lp = dtled_lp5815(color->rgb);
++	if (!gpio && !lp)
++		printf("dtled: no status LED\n");
++	return CMD_RET_SUCCESS;
++}
++
++U_BOOT_CMD(dtled, 2, 0, do_dtled,
++	   "Dronetag status LED",
++	   "off|red|green|blue|yellow|magenta|white\n"
++	   "    - set the colour on every status LED of the boot-pin aliases\n"
++	   "      (GPIO RGB LED dt-status-led-red/-green/-blue, LP5815\n"
++	   "      dt-status-led-lp5815)"
++);

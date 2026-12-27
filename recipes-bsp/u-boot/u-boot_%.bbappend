@@ -11,6 +11,8 @@ SRC_URI += "\
     file://bootcmd.cfg \
     file://_bootcmd.cfg \
     file://setexpr-fmt.cfg \
+    file://0001-cmd-dtled-Dronetag-status-LED-command.patch \
+    file://dtled.cfg \
 "
 
 UBOOT_ENV = "boot"
